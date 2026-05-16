@@ -143,6 +143,7 @@ results_dir = os.path.join('results', '{}_{}'.format(args.env, args.id))
 os.makedirs(results_dir, exist_ok=True)
 np.random.seed(args.seed)
 torch.manual_seed(args.seed)
+
 if torch.cuda.is_available() and not args.disable_cuda:
     print("using CUDA")
     args.device = torch.device('cuda')

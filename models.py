@@ -563,7 +563,7 @@ class NLR(nn.Module):
         next_state_vector = self.logic_state_embedding(next_state)
         action_vector = self.logic_action_embedding(state, action)
         pre_sim, constraint = self.predict(state_vector, action_vector, next_state_vector)
-        r_loss = self.logic_regularizer(constraint)
+        r_loss = self.logic_regular(constraint)
         l2_loss = self.l2()
 
         return pre_sim, r_loss, l2_loss
