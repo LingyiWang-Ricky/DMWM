@@ -21,6 +21,7 @@ parser = argparse.ArgumentParser(description='Dual Mind World Model')
 parser.add_argument('--id', type=str, default='default', help='Experiment ID')
 parser.add_argument('--seed', type=int, default=1, metavar='S', help='Random seed')
 parser.add_argument('--disable-cuda', action='store_true', help='Disable CUDA')
+parser.add_argument('--num-workers', type=int, default=0, metavar='N', help='Torch CPU thread workers (0 uses default)')
 parser.add_argument(
     '--env',
     type=str,
@@ -151,6 +152,16 @@ if torch.cuda.is_available() and not args.disable_cuda:
 else:
     print("using CPU")
     args.device = torch.device('cpu')
+
+# Optional CPU tuning (useful on Windows CPU training)
+if args.num_workers > 0:
+    torch.set_num_threads(args.num_workers)
+    if hasattr(torch, 'set_num_interop_threads'):
+        torch.set_num_interop_threads(max(1, args.num_workers // 2))
+
+if hasattr(torch.backends, 'cudnn'):
+    torch.backends.cudnn.benchmark = True
+
 metrics = {
     'steps': [],
     'episodes': [],

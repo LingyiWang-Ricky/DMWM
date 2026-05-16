@@ -70,9 +70,8 @@ def postprocess_observation(observation, bit_depth):
 
 
 def _images_to_observation(images, bit_depth):
-    images = torch.tensor(
-        cv2.resize(images, (64, 64), interpolation=cv2.INTER_LINEAR).transpose(2, 0, 1), dtype=torch.float32
-    )  # Resize and put channel first
+    resized = cv2.resize(images, (64, 64), interpolation=cv2.INTER_LINEAR)
+    images = torch.from_numpy(resized.transpose(2, 0, 1)).float()  # Resize and put channel first
     preprocess_observation_(images, bit_depth)  # Quantise, centre and dequantise inplace
     return images.unsqueeze(dim=0)  # Add batch dimension
 
@@ -100,17 +99,17 @@ class ControlSuiteEnv:
         self.t = 0  # Reset internal timer
         state = self._env.reset()
         if self.symbolic:
-            return torch.tensor(
-                np.concatenate(
-                    [np.asarray([obs]) if isinstance(obs, float) else obs for obs in state.observation.values()], axis=0
-                ),
-                dtype=torch.float32,
-            ).unsqueeze(dim=0)
+            obs = np.concatenate(
+                [np.asarray([obs], dtype=np.float32) if isinstance(obs, float) else np.asarray(obs, dtype=np.float32)
+                 for obs in state.observation.values()],
+                axis=0,
+            )
+            return torch.from_numpy(obs).unsqueeze(dim=0)
         else:
             return _images_to_observation(self._env.physics.render(camera_id=0), self.bit_depth)
 
     def step(self, action):
-        action = action.detach().numpy()
+        action = action.detach().cpu().numpy()
         reward = 0
         for k in range(self.action_repeat):
             state = self._env.step(action)
@@ -120,12 +119,12 @@ class ControlSuiteEnv:
             if done:
                 break
         if self.symbolic:
-            observation = torch.tensor(
-                np.concatenate(
-                    [np.asarray([obs]) if isinstance(obs, float) else obs for obs in state.observation.values()], axis=0
-                ),
-                dtype=torch.float32,
-            ).unsqueeze(dim=0)
+            obs = np.concatenate(
+                [np.asarray([obs], dtype=np.float32) if isinstance(obs, float) else np.asarray(obs, dtype=np.float32)
+                 for obs in state.observation.values()],
+                axis=0,
+            )
+            observation = torch.from_numpy(obs).unsqueeze(dim=0)
         else:
             observation = _images_to_observation(self._env.physics.render(camera_id=0), self.bit_depth)
         return observation, reward, done
@@ -171,12 +170,12 @@ class GymEnv:
         self.t = 0  # Reset internal timer
         state = self._env.reset()
         if self.symbolic:
-            return torch.tensor(state, dtype=torch.float32).unsqueeze(dim=0)
+            return torch.from_numpy(np.asarray(state, dtype=np.float32)).unsqueeze(dim=0)
         else:
             return _images_to_observation(self._env.render(mode='rgb_array'), self.bit_depth)
 
     def step(self, action):
-        action = action.detach().numpy()
+        action = action.detach().cpu().numpy()
         reward = 0
         for k in range(self.action_repeat):
             state, reward_k, done, _ = self._env.step(action)
@@ -186,7 +185,7 @@ class GymEnv:
             if done:
                 break
         if self.symbolic:
-            observation = torch.tensor(state, dtype=torch.float32).unsqueeze(dim=0)
+            observation = torch.from_numpy(np.asarray(state, dtype=np.float32)).unsqueeze(dim=0)
         else:
             observation = _images_to_observation(self._env.render(mode='rgb_array'), self.bit_depth)
         return observation, reward, done
