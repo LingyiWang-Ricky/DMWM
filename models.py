@@ -595,9 +595,9 @@ class NLR(nn.Module):
         return pre_sim
 
 class System2LogicalInference(nn.Module):
-    """Upgraded System-2 module with predicate discovery, neural logic ops, and rule coherence."""
+    """System-2 aligned with predicate discovery, logic operators, rule learning and repair."""
 
-    def __init__(self, state_size, action_size, logic_dim=64, num_predicates=16, num_rules=8, eps=1e-6, activation_function='elu'):
+    def __init__(self, state_size, action_size, logic_dim=64, num_predicates=16, num_rules=8, eps=1e-6, activation_function='elu', psi=0.5):
         super().__init__()
         self.state_size = state_size
         self.action_size = action_size
@@ -605,7 +605,7 @@ class System2LogicalInference(nn.Module):
         self.num_predicates = num_predicates
         self.num_rules = num_rules
         self.eps = eps
-        self.act_fn = getattr(F, activation_function)
+        self.psi = psi
 
         self.true_anchor = nn.Parameter(torch.ones(1, logic_dim), requires_grad=False)
         self.false_anchor = nn.Parameter(-torch.ones(1, logic_dim), requires_grad=False)
@@ -613,7 +613,6 @@ class System2LogicalInference(nn.Module):
         self.predicate_head = nn.Linear(state_size, num_predicates)
         self.context_mlp = nn.Sequential(nn.Linear(state_size + action_size, logic_dim), nn.ELU(), nn.Linear(logic_dim, logic_dim))
         self.rule_gate = nn.Linear(logic_dim, num_rules)
-
         self.antecedent_logits = nn.Parameter(torch.zeros(num_rules, num_predicates))
         self.consequent_logits = nn.Parameter(torch.zeros(num_rules, num_predicates))
         self.rule_weight_logits = nn.Parameter(torch.zeros(num_rules))
@@ -627,129 +626,116 @@ class System2LogicalInference(nn.Module):
         y = F.normalize(y, dim=-1)
         return torch.sigmoid(kappa * (x * y).sum(dim=-1))
 
-    def logic_not(self, x):
-        return x + self.not_net(x)
-
-    def logic_and(self, x, y):
-        return self.and_net(torch.cat([x, y], dim=-1))
-
-    def logic_or(self, x, y):
-        return self.or_net(torch.cat([x, y], dim=-1))
-
-    def logic_imply(self, x, y):
-        return self.logic_or(self.logic_not(x), y)
+    def logic_not(self, x): return x + self.not_net(x)
+    def logic_and(self, x, y): return self.and_net(torch.cat([x, y], dim=-1))
+    def logic_or(self, x, y): return self.or_net(torch.cat([x, y], dim=-1))
+    def logic_imply(self, x, y): return self.logic_or(self.logic_not(x), y)
 
     def discover_predicates(self, state):
         q = torch.sigmoid(self.predicate_head(state))
         p = (1 - q).unsqueeze(-1) * self.false_anchor + q.unsqueeze(-1) * self.true_anchor
         return q, p
 
+    def _operator_regularizers(self, x):
+        T = self.true_anchor.expand_as(x)
+        Fh = self.false_anchor.expand_as(x)
+        nx = self.logic_not(x)
+        r1 = self._sim(self.logic_not(torch.cat([x, self.true_anchor], dim=0)), torch.cat([x, self.true_anchor], dim=0)).mean()
+        r2 = (1 - self._sim(self.logic_not(self.logic_not(x)), x)).mean()
+        r3 = (1 - self._sim(self.logic_and(x, T), x)).mean()
+        r4 = (1 - self._sim(self.logic_and(x, Fh), Fh)).mean()
+        r5 = (1 - self._sim(self.logic_and(x, x), x)).mean()
+        r6 = (1 - self._sim(self.logic_and(x, nx), Fh)).mean()
+        r7 = (1 - self._sim(self.logic_or(x, Fh), x)).mean()
+        r8 = (1 - self._sim(self.logic_or(x, T), T)).mean()
+        r9 = (1 - self._sim(self.logic_or(x, x), x)).mean()
+        r10 = (1 - self._sim(self.logic_or(x, nx), T)).mean()
+        r11 = (1 - self._sim(self.logic_imply(x, T), T)).mean()
+        r12 = (1 - self._sim(self.logic_imply(x, Fh), nx)).mean()
+        r13 = (1 - self._sim(self.logic_imply(x, x), T)).mean()
+        r14 = (1 - self._sim(self.logic_imply(x, nx), nx)).mean()
+        regs = [r1,r2,r3,r4,r5,r6,r7,r8,r9,r10,r11,r12,r13,r14]
+        return torch.stack(regs).sum(), regs
+
     def coherence(self, state, action, next_state):
         q_t, p_t = self.discover_predicates(state)
-        q_next, p_next = self.discover_predicates(next_state)
-
-        u = torch.sigmoid(self.antecedent_logits)  # [R,K]
-        y = F.softmax(self.consequent_logits, dim=-1)  # [R,K]
-        pi = F.softmax(self.rule_weight_logits, dim=-1)  # [R]
-
-        context = self.context_mlp(torch.cat([state, action], dim=-1))
-        rho = torch.sigmoid(self.rule_gate(context))  # [B,R]
-
-        B = state.shape[0]
-        A_rt = []
-        B_rt = []
-        v_rt = []
+        _, p_next = self.discover_predicates(next_state)
+        u = torch.sigmoid(self.antecedent_logits)
+        y = F.softmax(self.consequent_logits, dim=-1)
+        pi = F.softmax(self.rule_weight_logits, dim=-1)
+        rho = torch.sigmoid(self.rule_gate(self.context_mlp(torch.cat([state, action], dim=-1))))
+        B = state.size(0)
+        sat = []
         for r in range(self.num_rules):
-            ur = u[r].view(1, self.num_predicates, 1)
-            masked = ur * p_t + (1 - ur) * self.true_anchor.view(1, 1, -1)
-            a = masked[:, 0]
-            for k in range(1, self.num_predicates):
-                a = self.logic_and(a, masked[:, k])
-            gate_vec = (1 - rho[:, r:r+1]) * self.false_anchor + rho[:, r:r+1] * self.true_anchor
+            masked = u[r].view(1,-1,1)*p_t + (1-u[r]).view(1,-1,1)*self.true_anchor.view(1,1,-1)
+            a = masked[:,0]
+            for k in range(1,self.num_predicates): a = self.logic_and(a, masked[:,k])
+            gate_vec=(1-rho[:,r:r+1])*self.false_anchor + rho[:,r:r+1]*self.true_anchor
             a = self.logic_and(a, gate_vec)
-            b = (y[r].view(1, self.num_predicates, 1) * p_next).sum(dim=1)
-            phi = self.logic_imply(a, b)
-            v = self._sim(phi, self.true_anchor.expand(B, -1)).clamp(self.eps, 1 - self.eps)
-            A_rt.append(a); B_rt.append(b); v_rt.append(v)
+            b = (y[r].view(1,-1,1)*p_next).sum(dim=1)
+            sat.append(self._sim(self.logic_imply(a,b), self.true_anchor.expand(B,-1)).clamp(self.eps,1-self.eps))
+        v = torch.stack(sat, dim=1)
+        upsilon = torch.exp((pi.view(1,-1)*torch.log(v)).sum(dim=1))
 
-        v = torch.stack(v_rt, dim=1)
-        upsilon = torch.exp((pi.view(1, -1) * torch.log(v)).sum(dim=1))
-
-        bal = ((q_t.mean(dim=0) - 0.5) ** 2).mean()
+        bal = ((q_t.mean(dim=0) - self.psi) ** 2).sum()
         qn = q_t - q_t.mean(dim=0, keepdim=True)
-        cov = (qn.T @ qn) / max(1, qn.shape[0] - 1)
+        cov = (qn.T @ qn) / max(1, qn.shape[0]-1)
         std = torch.sqrt(torch.diag(cov) + self.eps)
-        corr = cov / (std.unsqueeze(1) * std.unsqueeze(0) + self.eps)
-        dec = ((corr - torch.eye(self.num_predicates, device=corr.device)) ** 2).mean()
+        corr = cov / (std[:,None]*std[None,:] + self.eps)
+        dec = ((corr - torch.eye(self.num_predicates, device=corr.device))**2).sum()
 
-        rule_loss = -torch.log(upsilon + self.eps).mean()
-        return {
-            'coherence': upsilon,
-            'rule_satisfaction': v,
-            'rule_weights': pi,
-            'rule_loss': rule_loss,
-            'bal_loss': bal,
-            'dec_loss': dec,
-            'total_loss': rule_loss + 0.1 * bal + 0.1 * dec,
-        }
+        lreg, regs = self._operator_regularizers(p_t.reshape(-1, self.logic_dim))
+        return {'coherence':upsilon,'rule_satisfaction':v,'rule_weights':pi,'u':u,'y':y,'bal_loss':bal,'dec_loss':dec,'reg_loss':lreg,'regs':regs}
+
+    def extract_rules(self, tau_u=0.5):
+        u = torch.sigmoid(self.antecedent_logits)
+        y = F.softmax(self.consequent_logits, dim=-1)
+        rules=[]
+        for r in range(self.num_rules):
+            A = torch.where(u[r] > tau_u)[0].tolist()
+            k = int(torch.argmax(y[r]).item())
+            rules.append({'rule':r,'antecedent':A,'consequent':k})
+        return rules
 
     def contrastive_rule_loss(self, pos_state, pos_action, pos_next_state, neg_next_state):
         pos = self.coherence(pos_state, pos_action, pos_next_state)
         neg = self.coherence(pos_state, pos_action, neg_next_state)
-        pos_term = -torch.log(pos['coherence'].clamp(self.eps, 1 - self.eps)).mean()
-        neg_term = -torch.log((1 - neg['coherence']).clamp(self.eps, 1 - self.eps)).mean()
-        return pos_term + neg_term, pos, neg
+        return (-torch.log(pos['coherence'].clamp(self.eps,1-self.eps)).mean()-torch.log((1-neg['coherence']).clamp(self.eps,1-self.eps)).mean(), pos, neg)
 
     def logic_shaping_loss(self, state_seq, action_seq, next_state_seq):
-        b, t, _ = state_seq.shape
-        scores = []
-        for i in range(t):
-            out = self.coherence(state_seq[:, i], action_seq[:, i], next_state_seq[:, i])
-            scores.append(torch.log(out['coherence'].clamp(self.eps, 1 - self.eps)))
+        scores=[torch.log(self.coherence(state_seq[:,i], action_seq[:,i], next_state_seq[:,i])['coherence'].clamp(self.eps,1-self.eps)) for i in range(state_seq.shape[1])]
         return -torch.stack(scores, dim=1).mean()
 
     def candidate_weights(self, returns, coherence_logs, eta=1.0, temperature=1.0):
-        logits = (returns + eta * coherence_logs) / max(temperature, self.eps)
-        return torch.softmax(logits, dim=0)
+        return torch.softmax((returns + eta * coherence_logs)/max(temperature,self.eps), dim=0)
 
     def diagnose_unsat_core(self, state, action, next_state, topz=3):
-        out = self.coherence(state, action, next_state)
-        v = out['rule_satisfaction']
-        pi = out['rule_weights'].view(1, -1)
-        delta = -pi * torch.log(v.clamp(self.eps, 1 - self.eps))
-        t_score = out['coherence']
-        t_star = torch.argmin(t_score)
-        topk = torch.topk(delta[t_star], k=min(topz, delta.shape[1]), largest=True).indices
-        return {'t_star': t_star, 'rule_core': topk, 'delta': delta, 'coherence': out['coherence']}
+        out=self.coherence(state,action,next_state); v=out['rule_satisfaction']; pi=out['rule_weights'].view(1,-1)
+        delta=-pi*torch.log(v.clamp(self.eps,1-self.eps)); t=torch.argmin(out['coherence'])
+        rules=torch.topk(delta[t],k=min(topz,delta.size(1))).indices
+        g=pi/(v.clamp(self.eps,1-self.eps))
+        u=out['u']
+        pred=torch.topk(u[rules].mean(dim=0),k=min(topz,u.size(1))).indices
+        return {'t_star':t,'rule_core':rules,'predicate_core':pred,'delta':delta,'sensitivity':g}
 
     def repair_window(self, state_window, action_window, next_state_window, steps=3, lr=1e-2, topz=3, threshold=0.7):
-        repaired = next_state_window.clone().detach().requires_grad_(True)
-        optimizer = torch.optim.SGD([repaired], lr=lr)
+        repaired=next_state_window.clone().detach(); interior=repaired[:,1:-1].clone().detach().requires_grad_(True)
+        opt=torch.optim.SGD([interior],lr=lr)
         for _ in range(steps):
-            optimizer.zero_grad()
-            total = 0.0
+            opt.zero_grad(); total=0.0
+            cur=torch.cat([repaired[:,:1],interior,repaired[:,-1:]],dim=1)
             for i in range(state_window.shape[1]):
-                out = self.coherence(state_window[:, i], action_window[:, i], repaired[:, i])
-                pi = out['rule_weights'].view(1, -1)
-                v = out['rule_satisfaction']
-                delta = -pi * torch.log(v.clamp(self.eps, 1 - self.eps))
-                topk = torch.topk(delta, k=min(topz, delta.shape[1]), dim=1).indices
-                gather_v = torch.gather(v, 1, topk)
-                total = total + torch.log(gather_v.clamp(self.eps, 1 - self.eps)).mean()
-            loss = -total / state_window.shape[1]
-            loss.backward()
-            optimizer.step()
+                out=self.coherence(state_window[:,i], action_window[:,i], cur[:,i]); pi=out['rule_weights'].view(1,-1); v=out['rule_satisfaction']
+                delta=-pi*torch.log(v.clamp(self.eps,1-self.eps)); top=torch.topk(delta, k=min(topz,delta.size(1)), dim=1).indices
+                total += torch.log(torch.gather(v,1,top).clamp(self.eps,1-self.eps)).mean()
+            (-total/state_window.shape[1]).backward(); opt.step()
             with torch.no_grad():
-                coh = []
-                for i in range(state_window.shape[1]):
-                    coh.append(self.coherence(state_window[:, i], action_window[:, i], repaired[:, i])['coherence'])
-                if torch.stack(coh, dim=1).min() >= threshold:
-                    break
+                repaired=torch.cat([repaired[:,:1],interior,repaired[:,-1:]],dim=1)
+                cs=[self.coherence(state_window[:,i],action_window[:,i],repaired[:,i])['coherence'] for i in range(state_window.shape[1])]
+                if torch.stack(cs,dim=1).min()>=threshold: break
         return repaired.detach()
 
     def forward(self, state, action, next_state):
-        out = self.coherence(state, action, next_state)
-        pre_sim = out['coherence']
-        r_loss = out['total_loss']
-        l2_loss = torch.tensor(0.0, device=state.device)
-        return pre_sim, r_loss, l2_loss
+        out=self.coherence(state,action,next_state)
+        s2_loss = -torch.log(out['coherence'].clamp(self.eps,1-self.eps)).mean() + 0.1*out['bal_loss'] + 0.1*out['dec_loss'] + 0.1*out['reg_loss']
+        return out['coherence'], s2_loss, torch.tensor(0.0, device=state.device)
