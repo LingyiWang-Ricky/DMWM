@@ -23,12 +23,12 @@ class ExperienceReplay:
 
     def append(self, observation, action, reward, done):
         if self.symbolic_env:
-            self.observations[self.idx] = observation.numpy()
+            self.observations[self.idx] = observation.cpu().numpy()
         else:
             self.observations[self.idx] = postprocess_observation(
-                observation.numpy(), self.bit_depth
+                observation.cpu().numpy(), self.bit_depth
             )  # Decentre and discretise visual observations (to save memory)
-        self.actions[self.idx] = action.numpy()
+        self.actions[self.idx] = action.cpu().numpy()
         self.rewards[self.idx] = reward
         self.nonterminals[self.idx] = not done
         self.idx = (self.idx + 1) % self.size
