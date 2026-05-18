@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 from env import CONTROL_SUITE_ENVS, GYM_ENVS, Env, EnvBatcher
 from memory import ExperienceReplay
-from models import ActorModel, Encoder, ObservationModel, RewardModel, TransitionModel, ValueModel, bottle, NLR
+from models import ActorModel, Encoder, ObservationModel, RewardModel, TransitionModel, ValueModel, bottle, NLR, System2LogicalInference
 from utils import FreezeParameters, imagine_ahead, lambda_return, lineplot, write_video
 
 # Hyperparameters
@@ -21,6 +21,7 @@ parser = argparse.ArgumentParser(description='Dual Mind World Model')
 parser.add_argument('--id', type=str, default='default', help='Experiment ID')
 parser.add_argument('--seed', type=int, default=1, metavar='S', help='Random seed')
 parser.add_argument('--disable-cuda', action='store_true', help='Disable CUDA')
+parser.add_argument('--num-workers', type=int, default=0, metavar='N', help='Torch CPU thread workers (0 uses default)')
 parser.add_argument(
     '--env',
     type=str,
@@ -53,6 +54,15 @@ parser.add_argument(
 parser.add_argument('--hidden-size', type=int, default=200, metavar='H', help='Hidden size')
 parser.add_argument('--logic-vector-size', type=int, default=64, metavar='L', help='Logic Vector size')
 parser.add_argument('--logic-layer-num', type=int, default=3, metavar='L', help='Logic Layer Number')
+parser.add_argument('--system2-version', type=str, default='nlr', choices=['nlr', 'latest'], help='System 2 implementation version')
+parser.add_argument('--logic-shaping-eta', type=float, default=1.0, help='System2->System1 coherence shaping scale')
+parser.add_argument('--logic-repair-steps', type=int, default=3, help='Gradient steps for imagination repair')
+parser.add_argument('--logic-repair-lr', type=float, default=1e-2, help='Learning rate for imagination repair')
+parser.add_argument('--logic-core-topz', type=int, default=3, help='Top-Z violated rules for core-gated repair')
+parser.add_argument('--logic-online-repair', action='store_true', help='Enable logic-guided action reranking/repair during online inference')
+parser.add_argument('--logic-candidate-actions', type=int, default=8, help='Number of local action candidates for logic-guided reranking')
+parser.add_argument('--logic-repair-threshold', type=float, default=0.7, help='Coherence threshold for accepting repaired rollout window')
+parser.add_argument('--logic-repair-window', type=int, default=3, help='Short rollout window length for online imagination repair')
 parser.add_argument('--belief-size', type=int, default=200, metavar='H', help='Belief/hidden size')
 parser.add_argument('--state-size', type=int, default=30, metavar='Z', help='State/latent size')
 parser.add_argument('--action-repeat', type=int, default=2, metavar='R', help='Action repeat')
@@ -151,6 +161,16 @@ if torch.cuda.is_available() and not args.disable_cuda:
 else:
     print("using CPU")
     args.device = torch.device('cpu')
+
+# Optional CPU tuning (useful on Windows CPU training)
+if args.num_workers > 0:
+    torch.set_num_threads(args.num_workers)
+    if hasattr(torch, 'set_num_interop_threads'):
+        torch.set_num_interop_threads(max(1, args.num_workers // 2))
+
+if hasattr(torch.backends, 'cudnn'):
+    torch.backends.cudnn.benchmark = True
+
 metrics = {
     'steps': [],
     'episodes': [],
@@ -227,9 +247,18 @@ value_model = ValueModel(args.belief_size, args.state_size, args.hidden_size, ar
     device=args.device
 )
 
-logic_model = NLR(args.state_size, env.action_size, args.logic_vector_size, args.logic_layer_num,
-                  args.logic_overshooting_distance).to(device=args.device)
-logic_model._init_weights()
+if args.system2_version == 'latest':
+    logic_model = System2LogicalInference(
+        args.state_size,
+        env.action_size,
+        logic_dim=args.logic_vector_size,
+        num_predicates=max(8, args.logic_vector_size // 4),
+        num_rules=max(4, args.logic_layer_num * 2),
+    ).to(device=args.device)
+else:
+    logic_model = NLR(args.state_size, env.action_size, args.logic_vector_size, args.logic_layer_num,
+                      args.logic_overshooting_distance).to(device=args.device)
+    logic_model._init_weights()
 logic_model.to(args.device)
 
 param_list = (
@@ -289,6 +318,70 @@ free_nats = torch.full((1,), args.free_nats, device=args.device)  # Allowed devi
 print("Dual Mind is ready")
 
 
+
+
+def _hard_negative_next_states(next_states):
+    # next_states: [T,B,D] -> choose nearest non-self as hard negatives
+    flat = next_states.reshape(-1, next_states.size(-1))
+    with torch.no_grad():
+        dist = torch.cdist(flat, flat)
+        eye = torch.eye(dist.size(0), device=dist.device, dtype=torch.bool)
+        dist = dist.masked_fill(eye, float('inf'))
+        idx = dist.argmin(dim=1)
+    return flat[idx].reshape_as(next_states)
+
+
+def _logic_rerank_action(args, logic_model, transition_model, belief, posterior_state, action):
+    if args.system2_version != 'latest' or not args.logic_online_repair:
+        return action
+    cand_n = max(1, args.logic_candidate_actions)
+    base = action
+    candidates = [base]
+    for _ in range(cand_n - 1):
+        noise = torch.randn_like(base) * args.action_noise
+        candidates.append(torch.clamp(base + noise, -1, 1))
+    acts = torch.cat(candidates, dim=0)
+    b = belief.expand(acts.size(0), -1)
+    s = posterior_state.expand(acts.size(0), -1)
+
+    # short-horizon candidate rollouts + logic-guided window repair/acceptance
+    horizon = max(2, args.logic_repair_window)
+    with torch.no_grad():
+        states, actions_seq, next_states = [], [], []
+        cur_b, cur_s = b, s
+        for _ in range(horizon):
+            trans = transition_model(cur_s, acts.unsqueeze(0), cur_b)
+            n_s = trans[1].squeeze(0)
+            states.append(cur_s)
+            actions_seq.append(acts)
+            next_states.append(n_s)
+            cur_s = n_s
+            cur_b = trans[0].squeeze(0)
+        state_w = torch.stack(states, dim=1)
+        act_w = torch.stack(actions_seq, dim=1)
+        next_w = torch.stack(next_states, dim=1)
+
+    repaired = logic_model.repair_window(
+        state_w, act_w, next_w,
+        steps=args.logic_repair_steps,
+        lr=args.logic_repair_lr,
+        topz=args.logic_core_topz,
+        threshold=args.logic_repair_threshold,
+    )
+
+    with torch.no_grad():
+        coh_pre = []
+        coh_post = []
+        for i in range(state_w.shape[1]):
+            coh_pre.append(logic_model.coherence(state_w[:, i], act_w[:, i], next_w[:, i])['coherence'])
+            coh_post.append(logic_model.coherence(state_w[:, i], act_w[:, i], repaired[:, i])['coherence'])
+        coh_pre = torch.stack(coh_pre, dim=1).mean(dim=1)
+        coh_post = torch.stack(coh_post, dim=1).mean(dim=1)
+        accept = coh_post >= coh_pre
+        score = torch.where(accept, coh_post, coh_pre)
+        best = torch.argmax(score)
+    return acts[best:best+1]
+
 def update_belief_and_act(args, env, planner, transition_model, encoder, belief, posterior_state, action, observation, explore=False):
 
     belief, _, _, _, posterior_state, _, _ = transition_model(
@@ -299,6 +392,7 @@ def update_belief_and_act(args, env, planner, transition_model, encoder, belief,
     )  # Remove time dimension from belief/state
 
     action = planner.get_action(belief, posterior_state, det=not (explore))
+    action = _logic_rerank_action(args, logic_model, transition_model, belief, posterior_state, action)
 
     if explore:
         action = torch.clamp(
@@ -597,6 +691,12 @@ for episode in tqdm(
                                                    imged_prior_states[1:])
 
         logic_loss = 1 - pre_sim.mean()
+        if args.system2_version == 'latest':
+            s_seq = imged_prior_states[:-1].transpose(0, 1)
+            a_seq = imged_actions[:-1].transpose(0, 1)
+            n_seq = imged_prior_states[1:].transpose(0, 1)
+            shaping_loss = logic_model.logic_shaping_loss(s_seq, a_seq, n_seq)
+            logic_loss = logic_loss + args.logic_shaping_eta * shaping_loss
 
         # Update System 1 With Logical Signal (logic loss) From System 2
         model_loss = observation_loss + reward_loss + kl_loss + 10 * logic_loss
@@ -614,6 +714,15 @@ for episode in tqdm(
         pre_sim, r_loss, l2_loss = logic_model(logic_posterior_states[:-1], actions[1:-1],
                                                logic_posterior_states[1:])
         logic_loss = 1 - pre_sim.mean() + r_loss + args.l2_weight * l2_loss
+        if args.system2_version == 'latest':
+            neg_next = _hard_negative_next_states(logic_posterior_states[1:])
+            ctr_loss, _, _ = logic_model.contrastive_rule_loss(
+                logic_posterior_states[:-1].reshape(-1, logic_posterior_states.size(-1)),
+                actions[1:-1].reshape(-1, actions.size(-1)),
+                logic_posterior_states[1:].reshape(-1, logic_posterior_states.size(-1)),
+                neg_next.reshape(-1, neg_next.size(-1)),
+            )
+            logic_loss = logic_loss + ctr_loss
         logic_model_optimizer.zero_grad()
         logic_loss.backward()
         nn.utils.clip_grad_norm_(logic_model.parameters(), args.grad_clip_norm, norm_type=2)
